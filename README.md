@@ -104,4 +104,4 @@ systemctl --user enable --now ptt-tray.service
 
 ## License
 
-Adapt as needed (MIT, GPL, etc.).
+This project is licensed under the GNU GPLv3 — see the LICENSE file for details.
