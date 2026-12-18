@@ -21,6 +21,11 @@ DEVICE = "/dev/input/by-id/usb-Logitech_G502_X_206231615046-event-mouse"
 RELEASE_DELAY_MS = 80
 SHOW_NOTIFICATION = False
 
+# Vérification périodique de cohérence bouton / micro
+WATCHDOG_INTERVAL_MS = 500
+# Délai entre deux tentatives de reconnexion de la souris
+RECONNECT_DELAY_MS = 2000
+
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "ptt_config.json"
 
@@ -101,29 +106,38 @@ class MicController:
             if ".monitor" not in s.name
         ]
 
-    def _resolve_source(self):
+    def _resolve_source(self, quiet: bool = False):
         """Retourne l'objet PulseSourceInfo courant, ou None si introuvable."""
         try:
             return self.pulse.get_source_by_name(self.source_name)
         except pulsectl.PulseIndexError:
-            log.warning("Source '%s' introuvable", self.source_name)
+            if not quiet:
+                log.warning("Source '%s' introuvable", self.source_name)
             return None
         except pulsectl.PulseError:
-            log.exception("Erreur pulsectl en résolvant la source")
+            if not quiet:
+                log.exception("Erreur pulsectl en résolvant la source")
             return None
 
-    def force_closed(self):
-        """Force le micro à être coupé, sans dépendre de l'état interne connu.
+    def real_state(self) -> bool | None:
+        """Lit l'état RÉEL du micro côté PulseAudio/PipeWire.
 
-        Sert à garantir un état de départ déterministe (micro fermé), au
-        lancement du programme et lors d'un changement de source micro,
-        indépendamment de l'état réel laissé par une session précédente.
+        Retourne True si le micro est ouvert, False s'il est coupé,
+        None si la source est introuvable.
         """
+        src = self._resolve_source(quiet=True)
+        if src is None:
+            return None
+        return not bool(src.mute)
+
+    def force_closed(self):
+        """Force le micro à être coupé, sans dépendre de l'état interne connu."""
         src = self._resolve_source()
         if src is None:
             return
         try:
             self.pulse.source_mute(src.index, True)
+            self.mic_on = False
         except pulsectl.PulseError:
             log.exception("Impossible de couper le micro")
 
@@ -137,9 +151,13 @@ class MicController:
         except pulsectl.PulseError:
             log.exception("Impossible de rouvrir le micro")
 
-    def set(self, state: bool) -> bool:
-        """Met à jour l'état micro si besoin. Retourne True si un changement a eu lieu."""
-        if state == self.mic_on:
+    def set(self, state: bool, force: bool = False) -> bool:
+        """Met à jour l'état micro si besoin. Retourne True si une action a eu lieu.
+
+        Avec force=True, l'état est appliqué même si le cache indique
+        qu'il est déjà correct (utilisé par le watchdog).
+        """
+        if state == self.mic_on and not force:
             return False
 
         src = self._resolve_source()
@@ -178,6 +196,7 @@ class MouseThread(QThread):
     buttonReleased = pyqtSignal()
     buttonLearned = pyqtSignal(int)
     deviceError = pyqtSignal(str)
+    deviceConnected = pyqtSignal()
 
     def __init__(self, trigger_code: int, device_path: str):
         super().__init__()
@@ -195,20 +214,71 @@ class MouseThread(QThread):
     def set_trigger_code(self, code: int):
         self.trigger_code = code
 
-    def run(self):
+    def is_trigger_held(self) -> bool | None:
+        """Lit l'état PHYSIQUE du bouton directement auprès du noyau.
+
+        Retourne True/False, ou None si la souris n'est pas disponible.
+        Indépendant des événements reçus : fonctionne même si un
+        relâchement a été perdu.
+        """
+        dev = self.device
+        if dev is None:
+            return None
+        try:
+            return self.trigger_code in dev.active_keys()
+        except (OSError, AttributeError):
+            return None
+
+    def _resync(self):
+        """Après une perte d'événements (SYN_DROPPED), réémet l'état réel du bouton."""
+        held = self.is_trigger_held()
+        log.warning("Événements souris perdus (SYN_DROPPED), resynchronisation : bouton %s",
+                    "appuyé" if held else "relâché")
+        if held is None or self.paused or self.learning:
+            return
+        if held:
+            self.buttonPressed.emit()
+        else:
+            self.buttonReleased.emit()
+
+    def _open_device(self) -> bool:
         try:
             self.device = InputDevice(self.device_path)
-        except (FileNotFoundError, OSError) as exc:
-            log.error("Impossible d'ouvrir le périphérique souris : %s", exc)
-            self.deviceError.emit(str(exc))
-            return
+            return True
+        except (FileNotFoundError, OSError):
+            self.device = None
+            return False
+
+    def run(self):
+        error_reported = False
 
         while self.running:
+            # --- (Re)connexion ---
+            if self.device is None:
+                if not self._open_device():
+                    if not error_reported:
+                        msg = f"Souris introuvable ({self.device_path}), nouvelle tentative en cours..."
+                        log.error(msg)
+                        self.deviceError.emit(msg)
+                        error_reported = True
+                    self.msleep(RECONNECT_DELAY_MS)
+                    continue
+
+                log.info("Souris connectée : %s", self.device.name)
+                if error_reported:
+                    self.deviceConnected.emit()
+                error_reported = False
+
+            # --- Lecture des événements ---
             try:
                 for event in self.device.read_loop():
 
                     if not self.running:
                         return
+
+                    if event.type == ecodes.EV_SYN and event.code == ecodes.SYN_DROPPED:
+                        self._resync()
+                        continue
 
                     if event.type != ecodes.EV_KEY:
                         continue
@@ -234,9 +304,19 @@ class MouseThread(QThread):
                         self.buttonReleased.emit()
 
             except OSError as exc:
+                if not self.running:
+                    return
                 log.error("Erreur de lecture du périphérique souris : %s", exc)
-                self.deviceError.emit(str(exc))
-                break
+                self.deviceError.emit(f"Souris déconnectée ({exc}), reconnexion...")
+                error_reported = True
+                # Le relâchement ne viendra jamais : on le simule.
+                self.buttonReleased.emit()
+                try:
+                    self.device.close()
+                except Exception:
+                    pass
+                self.device = None
+                self.msleep(RECONNECT_DELAY_MS)
 
     def stop(self):
         self.running = False
@@ -261,7 +341,7 @@ def main():
     if not Path(DEVICE).exists():
         log.warning(
             "Le périphérique %s n'existe pas encore (souris débranchée ?). "
-            "L'app démarre quand même, le bouton PTT ne fonctionnera pas.",
+            "L'app démarre quand même et réessaiera de s'y connecter.",
             DEVICE,
         )
 
@@ -347,12 +427,15 @@ def main():
     def on_device_error(msg: str):
         tray.showMessage(
             "Push-To-Talk",
-            f"Erreur périphérique souris : {msg}",
+            msg,
             QSystemTrayIcon.MessageIcon.Critical,
             3000,
         )
 
     mouse_thread.deviceError.connect(on_device_error)
+    mouse_thread.deviceConnected.connect(
+        lambda: notify("Push-To-Talk", "Souris reconnectée")
+    )
 
     def on_button_learned(code: int):
         mouse_thread.set_trigger_code(code)
@@ -375,21 +458,56 @@ def main():
 
     def on_pause_toggled(checked: bool):
         mouse_thread.paused = checked
+        release_timer.stop()
 
         if checked:
-            # On coupe un éventuel relâchement en cours et on force le micro ouvert.
-            release_timer.stop()
+            # Pause : micro ouvert en permanence, bouton désactivé.
             set_mic(True)
             notify("Push-To-Talk", "Pause activée : micro ouvert, bouton désactivé")
         else:
+            # Sortie de pause : on revient à l'état réel du bouton
+            # (avant, le micro restait ouvert jusqu'au prochain appui).
+            set_mic(bool(mouse_thread.is_trigger_held()))
             notify("Push-To-Talk", "Pause désactivée : bouton réactivé")
 
     pause_action.toggled.connect(on_pause_toggled)
+
+    # --- Watchdog : vérifie périodiquement bouton physique vs micro réel ---
+    def watchdog():
+        if mouse_thread.paused:
+            desired = True
+        else:
+            held = mouse_thread.is_trigger_held()
+            if mouse_thread.learning or held is None:
+                held = False
+            # Pendant le délai de relâchement, le micro doit encore être ouvert.
+            desired = held or release_timer.isActive()
+
+        real = mic.real_state()
+        if real is None:
+            return  # source introuvable, rien à faire
+
+        if real != desired or mic.mic_on != desired:
+            log.warning(
+                "Incohérence détectée (micro réel=%s, cache=%s, attendu=%s) : correction",
+                "ON" if real else "OFF",
+                "ON" if mic.mic_on else "OFF",
+                "ON" if desired else "OFF",
+            )
+            if not desired:
+                release_timer.stop()
+            mic.set(desired, force=True)
+            update_icon()
+
+    watchdog_timer = QTimer()
+    watchdog_timer.timeout.connect(watchdog)
+    watchdog_timer.start(WATCHDOG_INTERVAL_MS)
 
     mouse_thread.start()
 
     # --- Fermeture propre ---
     def cleanup():
+        watchdog_timer.stop()
         release_timer.stop()
         mouse_thread.stop()
         mouse_thread.wait(1000)
